@@ -1,0 +1,55 @@
+<Window x:Class="DeWebPcShellPoc.SiteAuthWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="站点授权"
+        Icon="pack://siteoforigin:,,,/Assets/deweb.ico"
+        Height="430" Width="560"
+        Background="#0a0f0c"
+        WindowStartupLocation="CenterOwner"
+        ResizeMode="NoResize">
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,14">
+            <Image Source="pack://siteoforigin:,,,/Assets/deweb-logo-64.png"
+                   Width="34" Height="34" Margin="0,0,10,0" RenderOptions.BitmapScalingMode="HighQuality"/>
+            <StackPanel>
+                <TextBlock Text="站点授权" Foreground="#2fd39a" FontSize="19" FontWeight="Bold"/>
+                <TextBlock Text="EXACT ORIGIN · WALLET ACCESS" Foreground="#7e8f85"
+                           FontFamily="Consolas" FontSize="9"/>
+            </StackPanel>
+        </StackPanel>
+
+        <Border Grid.Row="1" Background="#0d1310" BorderBrush="#1b2a23" BorderThickness="1"
+                CornerRadius="10" Padding="14">
+            <StackPanel>
+                <TextBlock x:Name="IntroText"
+                           Text="站点请求访问你的钱包。交易和签名仍会逐笔在 OKX App 中确认。"
+                           Foreground="#c3cec6" FontFamily="Consolas" FontSize="11"
+                           TextWrapping="Wrap" Margin="0,0,0,14"/>
+                <TextBlock Text="精确来源" Foreground="#7e8f85" FontFamily="Consolas" FontSize="9"/>
+                <TextBlock x:Name="OriginText" Foreground="#e8f5ec" FontFamily="Consolas"
+                           FontSize="13" FontWeight="Bold" TextWrapping="Wrap" Margin="0,3,0,12"/>
+                <TextBlock Text="请求方法" Foreground="#7e8f85" FontFamily="Consolas" FontSize="9"/>
+                <TextBlock x:Name="MethodText" Foreground="#c3cec6" FontFamily="Consolas"
+                           FontSize="10" Margin="0,3,0,12"/>
+                <TextBlock Text="当前链" Foreground="#7e8f85" FontFamily="Consolas" FontSize="9"/>
+                <TextBlock x:Name="ChainText" Foreground="#c3cec6" FontFamily="Consolas"
+                           FontSize="10" Margin="0,3,0,0"/>
+                <TextBlock Foreground="#ff9b7a" FontFamily="Consolas" FontSize="10"
+                           TextWrapping="Wrap" Margin="0,14,0,0"
+                           Text="只在你信任这个精确来源时允许。不要允许陌生或仿冒站点。"/>
+            </StackPanel>
+        </Border>
+
+        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+            <Button Content="拒绝" Click="Deny_Click" Padding="16,6" Margin="0,0,8,0" IsCancel="True"/>
+            <Button Content="允许连接" Click="Allow_Click" Padding="16,6" IsDefault="False"
+                    Background="#2fd39a" Foreground="#03150d" BorderBrush="#2fd39a" FontWeight="Bold"
+                    x:Name="AllowButton"/>
+        </StackPanel>
+    </Grid>
+</Window>
