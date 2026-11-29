@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build
+        run: dotnet build .\DeWebPcShellPoc.csproj -c Debug
+      - name: Guard source tree
+        shell: pwsh
+        run: |
+          $forbidden = Get-ChildItem -Recurse -File | Where-Object {
+            $_.FullName -match '(?i)(\\.secrets\\|/bin/|\\obj/|\\dist/|\\publish/)' -or
+            $_.Name -match '(?i)(\.pem$|\.key$|\.log$|\.wixpdb$|^site-sessions\.json$|^poc\.log$|^DeWEB\.wxs$)'
+          }
+          if ($forbidden) {
+            $forbidden | ForEach-Object FullName
+            throw "Forbidden release/local artifact in source tree"
+          }
+          $required = @('README.md', 'README-PUBLIC.md', 'DEVELOPMENT.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md')
+          foreach ($name in $required) {
+            if (-not (Test-Path (Join-Path $PWD $name))) { throw "Missing $name" }
+          }
+          $hits = Get-ChildItem -Recurse -File -Include *.cs,*.xaml,*.md,*.ps1,*.json |
+            Select-String -Pattern 'D:\\TAPECODE|C:\\Users\\|BEGIN (RSA |EC )?PRIVATE KEY|trk1_[A-Za-z0-9]'
+          if ($hits) {
+            $hits | Select-Object Path,LineNumber
+            throw "Possible local path or secret in source tree"
+          }
