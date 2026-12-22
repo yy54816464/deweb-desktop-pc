@@ -37,12 +37,6 @@ public partial class SiteWindow : Window
         "eth_maxPriorityFeePerGas"
     };
 
-    private static readonly HashSet<string> InteractiveMethods = new(StringComparer.Ordinal)
-    {
-        "eth_requestAccounts", "wallet_requestPermissions",
-        "eth_sendTransaction", "personal_sign", "eth_signTypedData_v4"
-    };
-
     private static readonly HashSet<string> ApprovalMethods = new(StringComparer.Ordinal)
     {
         "eth_requestAccounts", "wallet_requestPermissions",
@@ -117,6 +111,7 @@ public partial class SiteWindow : Window
     private string chainId = "0x38";
     private int navigationEpoch;
     private string[] accounts = Array.Empty<string>();
+    private long lastAccountProbeAt;
     private readonly HashSet<string> nativeApprovedScopes =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim nativeApprovalGate = new(1, 1);
@@ -152,15 +147,70 @@ public partial class SiteWindow : Window
         Closing += (_, _) => SaveWindowState();
         Closed += (_, _) =>
         {
+            // A closing site window must not leave an interactive wallet
+            // request pending; otherwise the wallet window stays resident and
+            // HideIfIdle never runs.
+            WalletWindow.CancelCurrentPendingForWindow(windowId);
             saveTimer?.Stop();
             var lease = profileLease;
             profileLease = null;
             if (lease is not null) ReleaseProfile(lease);
+            try { SiteWeb.Dispose(); } catch { }
+            // Closing a site popup can leave the hidden Desk with no visible
+            // windows; the wallet/session windows already ask the Desk to exit.
+            MainWindow.NotifySecondaryWindowClosed();
         };
         Loaded += SiteWindow_Loaded;
     }
 
     /// <summary>Clear provider account state in every live site window.</summary>
+    internal static List<SiteWindow> LiveInstances()
+    {
+        lock (AllInstances)
+        {
+            var live = AllInstances
+                .Select(x => x.TryGetTarget(out var w) ? w : null)
+                .Where(x => x is not null)
+                .Cast<SiteWindow>()
+                .ToList();
+            AllInstances.RemoveAll(x => !x.TryGetTarget(out _));
+            return live;
+        }
+    }
+
+    private static long lastWindowOpenAt;
+    private const int MaxLiveWindows = 8;
+
+    /// <summary>
+    /// One native gesture must not open an unbounded burst of windows.
+    /// </summary>
+    internal static bool AllowNewWindow()
+    {
+        if (LiveInstances().Count >= MaxLiveWindows) return false;
+        var now = Environment.TickCount64;
+        var last = Interlocked.Read(ref lastWindowOpenAt);
+        if (last != 0 && now - last < 700) return false;
+        Interlocked.Exchange(ref lastWindowOpenAt, now);
+        return true;
+    }
+
+    internal static bool AnyVisibleInstance()
+    {
+        foreach (var w in LiveInstances())
+        {
+            try { if (w.IsVisible) return true; } catch { }
+        }
+        return false;
+    }
+
+    internal static void CloseAllInstances()
+    {
+        foreach (var w in LiveInstances())
+        {
+            try { w.Close(); } catch { }
+        }
+    }
+
     public static void DisconnectAllWallets()
     {
         ClearAllSiteSessions();
@@ -351,6 +401,7 @@ public partial class SiteWindow : Window
 
     private static void ReleaseProfile(ProfileLease lease)
     {
+        // Shared profiles are a deliberate per-host cache for fast reopen.
         if (lease.Shared) return;
         lock (ProfileSlotsGate)
         {
@@ -360,6 +411,10 @@ public partial class SiteWindow : Window
                 if (used.Count == 0) ActiveProfileSlots.Remove(lease.HostKey);
             }
         }
+        // Each isolated slot key is unique to this window; drop its
+        // environment on every release, not only when the host slot count
+        // reaches zero (the last-closing slot otherwise leaks earlier keys).
+        SiteEnvironments.TryRemove(lease.Key, out _);
     }
 
     private static async Task<CoreWebView2Environment> GetSiteEnvironmentAsync(string profileKey)
@@ -451,24 +506,30 @@ public partial class SiteWindow : Window
 
         var origin = OriginOf(core?.Source ?? startUrl);
         if (origin.Length == 0) return;
-        if (!nativeApprovedScopes.Contains(ScopeKey(origin, "connect"))) return;
-        var epoch = Volatile.Read(ref sessionEpoch);
-        var wasConnected = accounts.Length > 0;
         var saved = LoadSiteSession(origin);
-        if (!wasConnected && string.IsNullOrEmpty(saved))
-            return; // Never auto-connect a site that has not been authorized.
-        if (!string.IsNullOrEmpty(saved)
-            && !string.Equals(saved, next[0], StringComparison.OrdinalIgnoreCase))
+        var current = accounts.Length > 0 ? accounts[0] : "";
+        var switched = (!string.IsNullOrEmpty(saved)
+                        && !string.Equals(saved, next[0], StringComparison.OrdinalIgnoreCase))
+                       || (!string.IsNullOrEmpty(current)
+                           && !next.Contains(current, StringComparer.OrdinalIgnoreCase));
+        if (switched)
         {
             // A wallet account switch must not silently hand the new account
-            // to every previously authorized site.
+            // to every previously authorized site. Revoke even when the
+            // in-memory connect scope is missing (e.g. a session restored
+            // after restart), otherwise the site keeps reading the old
+            // account because accounts is already non-empty.
             RemoveSiteSession(origin);
-            nativeApprovedScopes.RemoveWhere(
-                key => key.StartsWith(origin + "|", StringComparison.OrdinalIgnoreCase));
+            ForgetNativeApproval(origin);
             NotifyWalletDisconnected();
             Log.Write("site: account changed; site must re-authorize");
             return;
         }
+        if (!nativeApprovedScopes.Contains(ScopeKey(origin, "connect"))) return;
+        var epoch = Volatile.Read(ref sessionEpoch);
+        var wasConnected = accounts.Length > 0;
+        if (!wasConnected && string.IsNullOrEmpty(saved))
+            return; // Never auto-connect a site that has not been authorized.
         if (epoch != Volatile.Read(ref sessionEpoch)) return;
 
         accounts = next.ToArray();
@@ -832,6 +893,39 @@ public partial class SiteWindow : Window
             await SiteWeb.EnsureCoreWebView2Async(env);
             Log.Write($"site: t={loadClock.ElapsedMilliseconds}ms core ready");
             core = SiteWeb.CoreWebView2;
+            try
+            {
+                // Cloudflare Turnstile needs its challenges.cloudflare.com
+                // cookies, which Edge's default tracking prevention can drop.
+                // WebView2 exposes this only as a profile-wide switch (there is
+                // no per-origin exemption), so tracking prevention is off for
+                // every origin in this site window's profile. Accepted
+                // trade-off for Turnstile; the main container is untouched.
+                core.Profile.PreferredTrackingPreventionLevel =
+                    CoreWebView2TrackingPreventionLevel.None;
+                Log.Write("site: tracking prevention=none ua=" + core.Settings.UserAgent);
+            }
+            catch (Exception ex)
+            {
+                Log.Write("site: tracking prevention setting failed: " + ex.Message);
+            }
+            try
+            {
+                core.WebResourceResponseReceived += (_, e) =>
+                {
+                    try
+                    {
+                        var uri = e.Request.Uri ?? "";
+                        if (uri.Contains("challenges.cloudflare.com", StringComparison.OrdinalIgnoreCase))
+                            Log.Write("site: cf response " + e.Response.StatusCode + " " + uri);
+                    }
+                    catch { }
+                };
+            }
+            catch (Exception ex)
+            {
+                Log.Write("site: response hook failed: " + ex.Message);
+            }
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.AreDefaultContextMenusEnabled = false;
             core.Settings.IsStatusBarEnabled = false;
@@ -854,7 +948,7 @@ public partial class SiteWindow : Window
                     && Environment.TickCount64 - lastGestureAt < 10_000)
                     OpenExternal(external);
                 else
-                    Log.Write("site: blocked external scheme " + args.Uri);
+                    Log.Write("site: blocked external scheme " + SafeUriForLog(args.Uri));
             };
 
             var assets = Path.Combine(AppContext.BaseDirectory, "Assets");
@@ -868,6 +962,19 @@ public partial class SiteWindow : Window
             await core.AddScriptToExecuteOnDocumentCreatedAsync(bootstrap);
 
             core.WebMessageReceived += Core_WebMessageReceived;
+            core.FrameNavigationStarting += (_, args) =>
+            {
+                // An iframe (or any sub-frame) to the official Desk host would
+                // run the live page in a site profile; block it like top-level
+                // navigation. FrameNavigationStarting covers documents only,
+                // so images/scripts from that host are unaffected.
+                if (Uri.TryCreate(args.Uri, UriKind.Absolute, out var frameUri)
+                    && IsOfficialDeskHost(frameUri.Host))
+                {
+                    args.Cancel = true;
+                    Log.Write("site: blocked official Desk frame " + SafeUriForLog(args.Uri));
+                }
+            };
             core.NavigationStarting += (_, args) =>
             {
                 if (!Uri.TryCreate(args.Uri, UriKind.Absolute, out var navUri)
@@ -878,9 +985,43 @@ public partial class SiteWindow : Window
                         && Environment.TickCount64 - lastGestureAt < 10_000)
                         OpenExternal(navUri);
                     else
-                        Log.Write("site: blocked non-https navigation " + args.Uri);
+                        Log.Write("site: blocked non-https navigation " + SafeUriForLog(args.Uri));
                     return;
                 }
+                if (IsOfficialDeskHost(navUri.Host))
+                {
+                    args.Cancel = true;
+                    Log.Write("site: blocked official Desk host in SiteWindow " + navUri.Host);
+                    return;
+                }
+                if (IsAllowedExternalUri(navUri)
+                    && Environment.TickCount64 - lastGestureAt < 10_000)
+                {
+                    args.Cancel = true;
+                    OpenExternal(navUri);
+                    return;
+                }
+                // A full document navigation destroys the page that owns any
+                // in-flight wallet request. Cancel those waiters so HideIfIdle
+                // can hide the wallet instead of leaving it resident forever.
+                // Pure fragment changes keep the same document and are ignored.
+                try
+                {
+                    var sameDocument = false;
+                    if (!string.IsNullOrEmpty(core.Source)
+                        && Uri.TryCreate(core.Source, UriKind.Absolute, out var oldUri))
+                    {
+                        sameDocument =
+                            string.Equals(oldUri.Scheme, navUri.Scheme, StringComparison.OrdinalIgnoreCase)
+                            && string.Equals(oldUri.Host, navUri.Host, StringComparison.OrdinalIgnoreCase)
+                            && oldUri.Port == navUri.Port
+                            && string.Equals(oldUri.AbsolutePath, navUri.AbsolutePath, StringComparison.Ordinal)
+                            && string.Equals(oldUri.Query, navUri.Query, StringComparison.Ordinal);
+                    }
+                    if (!sameDocument)
+                        WalletWindow.CancelCurrentPendingForWindow(windowId);
+                }
+                catch { }
                 ShowLoading("正在加载站点…");
                 loadingRevealed = false;
                 AddressBox.Text = args.Uri;
@@ -927,7 +1068,19 @@ public partial class SiteWindow : Window
                 }
                 if (Uri.TryCreate(args.Uri, UriKind.Absolute, out var child)
                     && string.Equals(child.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (IsOfficialDeskHost(child.Host))
+                    {
+                        Log.Write("site: blocked official Desk popup " + child.Host);
+                        return;
+                    }
+                    if (!AllowNewWindow())
+                    {
+                        Log.Write("site: popup blocked by window cap/rate limit");
+                        return;
+                    }
                     new SiteWindow(args.Uri, walletProvider, chainHint: chainHint).Show();
+                }
                 else if (child is not null && IsAllowedExternalUri(child)
                          && Environment.TickCount64 - lastGestureAt < 10_000)
                     OpenExternal(child);
@@ -992,9 +1145,22 @@ public partial class SiteWindow : Window
                 }
                 var url = FirstStringParam(root);
                 var hint = StringParam(root, 1);
-                if (IsSafeSiteUrl(url))
+                if (IsSafeSiteUrl(url)
+                    && Uri.TryCreate(url, UriKind.Absolute, out var openUri))
+                {
+                    if (IsOfficialDeskHost(openUri.Host))
+                    {
+                        Log.Write("site: blocked official Desk open_site " + openUri.Host);
+                        return;
+                    }
+                    if (!AllowNewWindow())
+                    {
+                        Log.Write("site: open_site blocked by window cap/rate limit");
+                        return;
+                    }
                     new SiteWindow(url, walletProvider,
                         chainHint: string.IsNullOrWhiteSpace(hint) ? chainHint : hint).Show();
+                }
                 return;
             }
 
@@ -1009,7 +1175,7 @@ public partial class SiteWindow : Window
 
             // Android SiteActivity refuses interactive requests without a real
             // page gesture; keep that behavior to prevent page-load popups.
-            if (InteractiveMethods.Contains(method)
+            if (method != "wallet_switchEthereumChain" && WalletWindow.IsInteractiveMethod(method)
                 && Environment.TickCount64 - lastGestureAt > 10_000)
             {
                 SendError(id, "请先在页面上点击连接");
@@ -1043,16 +1209,18 @@ public partial class SiteWindow : Window
                     if (!string.IsNullOrEmpty(saved))
                     {
                         var live = await WalletWindow.TryGetLiveAccountsAsync();
-                        if (!StillCurrentDocument(origin, navigationEpochAtRequest))
+                        if (!StillCurrentDocument(origin, navigationEpochAtRequest)
+                            || sessionEpochAtRequest != Volatile.Read(ref sessionEpoch))
                         {
-                            Log.Write("site: dropped eth_accounts after navigation");
+                            Log.Write("site: dropped eth_accounts after navigation/disconnect");
                             return;
                         }
                         // Strict default: a saved address is only restored
                         // when the live wallet is reachable and contains it.
-                        if (live is not null && live.Length > 0)
+                        if (live is not null)
                         {
-                            if (!live.Contains(saved, StringComparer.OrdinalIgnoreCase))
+                            if (live.Length == 0
+                                || !live.Contains(saved, StringComparer.OrdinalIgnoreCase))
                             {
                                 RemoveSiteSession(origin);
                                 saved = null;
@@ -1060,12 +1228,40 @@ public partial class SiteWindow : Window
                         }
                         else if (!ProfileSettings.AllowOfflineSiteSession)
                         {
-                            RemoveSiteSession(origin);
+                            // Wallet unreachable: fail closed for THIS request
+                            // but keep the saved session; a transient wallet
+                            // failure must not wipe every site login.
                             saved = null;
                         }
                     }
                     if (!string.IsNullOrEmpty(saved))
                         accounts = new[] { saved };
+                }
+                else if (Environment.TickCount64 - lastAccountProbeAt > 5000)
+                {
+                    // The accounts event can be missed (wallet page closed, OKX
+                    // reconnect, an event dropped). Re-check the live wallet
+                    // occasionally instead of serving a stale address forever.
+                    lastAccountProbeAt = Environment.TickCount64;
+                    var live = await WalletWindow.TryGetLiveAccountsAsync();
+                    if (!StillCurrentDocument(origin, navigationEpochAtRequest)
+                        || sessionEpochAtRequest != Volatile.Read(ref sessionEpoch))
+                    {
+                        Log.Write("site: dropped eth_accounts probe after navigation/disconnect");
+                        return;
+                    }
+                    if (live is not null)
+                    {
+                        var stillThere = live.Any(l => accounts.Any(a =>
+                            string.Equals(a, l, StringComparison.OrdinalIgnoreCase)));
+                        if (!stillThere)
+                        {
+                            RemoveSiteSession(origin);
+                            ForgetNativeApproval(origin);
+                            NotifyWalletDisconnected();
+                            Log.Write("site: account changed without event; site must re-authorize");
+                        }
+                    }
                 }
                 SendResult(id, JsonSerializer.SerializeToElement(accounts));
                 return;
@@ -1096,13 +1292,14 @@ public partial class SiteWindow : Window
                 return;
             }
 
-            if (InteractiveMethods.Contains(method)
+            if (method != "wallet_switchEthereumChain" && WalletWindow.IsInteractiveMethod(method)
                 && Environment.TickCount64 - lastGestureAt > 10_000)
             {
                 SendError(id, "请先在页面上点击连接");
                 return;
             }
 
+            WalletWindow? interactiveWallet = null;
             try
             {
                 var switchHex = method == "wallet_switchEthereumChain" ? ChainIdParam(root) : "";
@@ -1131,6 +1328,7 @@ public partial class SiteWindow : Window
                 var siteApproved = nativeApprovedScopes.Contains(
                     ScopeKey(origin, "connect"));
                 var wallet = walletProvider();
+                if (WalletWindow.IsInteractiveMethod(method)) interactiveWallet = wallet;
                 wallet.Activate();
                 var result = await wallet.RequestAsync(
                     method, parameters, origin,
@@ -1205,19 +1403,18 @@ public partial class SiteWindow : Window
                     Log.Write("site: chain switched " + chainId + " hint=" + chainHint);
                 }
                 SendResult(id, result);
-                if (InteractiveMethods.Contains(method))
-                    wallet.HideIfIdle();
             }
             catch (Exception ex)
             {
                 Log.Write("site: wallet method failed " + method + ": " + ex.Message);
                 if (!StillCurrentDocument(origin, navigationEpochAtRequest))
                     return;
-                SendError(id, ex.Message);
-                if (InteractiveMethods.Contains(method))
-                {
-                    try { walletProvider().HideIfIdle(); } catch { }
-                }
+                var code = ex is WalletRequestException wre ? wre.Code : -32603;
+                SendError(id, ex.Message, code);
+            }
+            finally
+            {
+                interactiveWallet?.HideIfIdle();
             }
         }
         catch (Exception ex)
@@ -1625,6 +1822,26 @@ public partial class SiteWindow : Window
                && uri.UserInfo.Length == 0;
     }
 
+    private static string SafeUriForLog(string? raw)
+    {
+        try
+        {
+            if (Uri.TryCreate(raw, UriKind.Absolute, out var uri))
+                return uri.GetLeftPart(UriPartial.Path);
+        }
+        catch { }
+        return "(invalid uri)";
+    }
+
+    /** Official Desk hosts run only in the hash-verified main container. */
+    internal static bool IsOfficialDeskHost(string? host)
+    {
+        host = (host ?? "").TrimEnd('.').ToLowerInvariant();
+        return host == "app.dewebdesk.link"
+               || host == "dewebdesk.link"
+               || host == "appassets.androidplatform.net";
+    }
+
     private bool RecentNativeInput()
     {
         try
@@ -1714,7 +1931,13 @@ public partial class SiteWindow : Window
         var scheme = uri.Scheme.ToLowerInvariant();
         if (scheme is "okx" or "okxwallet" or "okxweb3" or "metamask" or "wc" or "mailto")
             return true;
-        return false;
+        if (!string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase))
+            return false;
+        var host = uri.Host.ToLowerInvariant();
+        if (host is "okx.com" or "www.okx.com" or "link.okx.com" or "web3link.okx.com")
+            return true;
+        return host == "web3.okx.com"
+               && uri.AbsolutePath.StartsWith("/ul/connect", StringComparison.OrdinalIgnoreCase);
     }
 
     private static void OpenExternal(Uri uri)

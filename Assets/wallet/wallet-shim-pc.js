@@ -55,13 +55,15 @@
     focusWallet: function () { post({ type: 'focus' }); },
     debug: function (message) { post({ type: 'debug', message: String(message || '') }); },
     membershipChanged: function () { post({ type: 'membership_changed' }); },
-    rpc: function () { return Promise.resolve(null); }
+    rpc: function () { return Promise.reject(new Error('native rpc unavailable')); }
   };
 
   window.__dewebWalletRequest = function (req) {
     try {
       if (window.__dewebWalletHandler) window.__dewebWalletHandler(req);
-      else post({ type: 'error', message: 'wallet handler not ready' });
-    } catch (e) { post({ type: 'error', message: String(e && e.message || e) }); }
+      else post({ id: req && req.id, error: { code: -32603, message: 'wallet handler not ready' } });
+    } catch (e) {
+      post({ id: req && req.id, error: { code: -32603, message: String(e && e.message || e) } });
+    }
   };
 })();

@@ -33,10 +33,16 @@
     return new Promise(function (resolve, reject) {
       var id = frameSalt + '-r' + (++seq);
       var interactive = /^(eth_requestAccounts|wallet_requestPermissions|wallet_switchEthereumChain|eth_sendTransaction|personal_sign|eth_signTypedData_v4)$/.test(method);
-      var timer = setTimeout(function () {
-        pending.delete(id);
-        reject(Object.assign(new Error('bridge timeout'), { code: -32603 }));
-      }, interactive ? 300000 : 15000);
+      // Never reject a user-facing interactive request on a timer: the user
+      // may still approve in the wallet after the timer, and a dApp retry
+      // would duplicate the transaction. Cancellation is explicit.
+      var timer = null;
+      if (!interactive) {
+        timer = setTimeout(function () {
+          pending.delete(id);
+          reject(Object.assign(new Error('bridge timeout'), { code: -32603 }));
+        }, 15000);
+      }
       pending.set(id, { resolve: resolve, reject: reject, timer: timer, method: method, params: params || [] });
       try {
         window.dewebBridge.postMessage(JSON.stringify({ id: id, method: method, params: params || [] }));

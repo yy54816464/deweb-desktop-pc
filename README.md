@@ -1,10 +1,12 @@
-# DeWEB PC Shell 0.1.0
+# DeWEB PC Shell 0.1.18
 
 Windows 桌面版 DeWEB：WPF + WebView2，链上 Web 容器直读，钱包操作由 OKX App 完成。
 
+DeWEB Desk 属于 **TapeOut** 生态：链上 Web 桌面内置 TapeOut 官方协议（`tapeout.net`）与 TapeOut 应用导航（`tapeout.link`）。
+
 ## 安装
 
-运行 `DeWEB-PC-0.1.0-win-x64.msi`，或解压 `DeWEB-PC-0.1.0-win-x64.zip` 后启动
+运行 `DeWEB-PC-0.1.18-win-x64.msi`，或解压 `DeWEB-PC-0.1.18-win-x64.zip` 后启动
 `DeWebPcShellPoc.exe`。
 
 - Windows 10/11 x64
@@ -28,10 +30,7 @@ Windows 桌面版 DeWEB：WPF + WebView2，链上 Web 容器直读，钱包操�
 - 页面字节 SHA-256 必须等于链上 `fileInfo.sha256`
 - 主文档缓存按当前链上 hash 校验，旧缓存不会遮住新页面
 
-设置中可打开“严格固定主文档”：
-
-- 只接受内置 root hash 或签名 policy 授权的 hash
-- 适合高风险用户；Web 更新前必须先发布签名 policy
+PC 与手机端一致：主容器始终跟随 X Layer 链上当前 `index.html` 与其 `fileInfo.sha256`，Web 更新后无需额外发布 policy。
 
 ## 安全边界
 
@@ -45,7 +44,6 @@ Windows 桌面版 DeWEB：WPF + WebView2，链上 Web 容器直读，钱包操�
 ## 更新
 
 - PC 更新清单：`https://download.dewebdesk.link/pc-latest.json`
-- 严格模式 policy：`https://download.dewebdesk.link/pc-main-policy.json`
 - 检查更新只打开官方下载页，不自动下载或安装
 
 ## 限制
@@ -53,7 +51,7 @@ Windows 桌面版 DeWEB：WPF + WebView2，链上 Web 容器直读，钱包操�
 - 安装包/EXE 没有 Authenticode 签名
 - 运行数据不承诺跨版本兼容
 - 同用户恶意软件仍可篡改同用户可写文件；本应用不能提供操作系统级隔离
-- 链上主文档默认跟随当前链上 hash；严格模式需要正确发布 policy
+- 链上主文档始终跟随当前链上 hash（与手机端一致）
 
 ## 许可证
 
