@@ -1,7 +1,11 @@
 ﻿using Microsoft.Web.WebView2.Core;
+using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net.Http;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -17,6 +21,149 @@ public partial class MainWindow : Window
     private const string CloudAuthOrigin = "https://cloud.dewebdesk.link";
     private const string SessionCookie = "__Host-deweb_session";
     private const string LegacyCookie = "deweb_session";
+
+    // Injected as code rather than a file so the signed Assets integrity
+    // manifest does not change. Adds "添加到桌面" to the Web Desk app menu and
+    // posts deweb_create_desktop_shortcut to the native .lnk writer.
+    private const string DesktopShortcutBridgeJs = """
+        (function () {
+          'use strict';
+          if (window.top !== window) return;
+          if (location.hostname !== 'app.dewebdesk.link') return;
+          if (!window.dewebBridge) return;
+
+          window.dewebShell = window.dewebShell || {};
+          if (typeof window.dewebShell.createDesktopShortcut !== 'function') {
+            window.dewebShell.createDesktopShortcut = function (url, title, chain) {
+              try {
+                window.dewebBridge.postMessage(JSON.stringify({
+                  id: 'deskcut-' + Date.now(),
+                  method: 'deweb_create_desktop_shortcut',
+                  bridgeVersion: 1,
+                  params: [String(url || ''), String(title || ''), String(chain || 'web')]
+                }));
+                return true;
+              } catch (e) { return false; }
+            };
+          }
+
+          try {
+            if (window.chrome && window.chrome.webview) {
+              window.chrome.webview.addEventListener('message', function (event) {
+                try {
+                  var m = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+                  if (!m || m.method !== 'deweb_desktop_shortcut_result') return;
+                  var msg = m.ok
+                    ? '已在桌面创建快捷方式。'
+                    : ('无法创建快捷方式：' + (m.error || '未知错误'));
+                  if (typeof window.showDialog === 'function') {
+                    window.showDialog(m.ok ? '添加到桌面' : '创建快捷方式失败', msg);
+                  } else {
+                    try { alert(msg); } catch (e) {}
+                  }
+                } catch (e) {}
+              });
+            }
+          } catch (e) {}
+
+          var lastTarget = null;
+          function targetOf(node) {
+            try { return node && node.closest ? node.closest('[data-open]') : null; }
+            catch (e) { return null; }
+          }
+          document.addEventListener('pointerdown', function (e) {
+            var b = targetOf(e.target);
+            if (b) lastTarget = b.getAttribute('data-open');
+          }, true);
+          document.addEventListener('contextmenu', function (e) {
+            var b = targetOf(e.target);
+            lastTarget = b ? b.getAttribute('data-open') : lastTarget;
+          }, true);
+
+          function resolveSite(name) {
+            if (!name) return null;
+            var app = null;
+            try {
+              var list = window.apps || [];
+              for (var i = 0; i < list.length; i++) {
+                if (list[i] && list[i].name === name) { app = list[i]; break; }
+              }
+            } catch (e) {}
+            if (!app) return null;
+            var url = '';
+            try { url = app.url || (typeof window.gwUrl === 'function' ? window.gwUrl(app) : ''); } catch (e) {}
+            var title = '';
+            try {
+              title = (typeof window.titleOf === 'function' ? window.titleOf(app) : '') ||
+                app.zh || app.en || app.name || name;
+            } catch (e) {}
+            return { url: url, title: title, chain: app.chain || 'web' };
+          }
+
+          document.addEventListener('click', function (e) {
+            var btn = null;
+            try {
+              btn = e.target && e.target.closest
+                ? e.target.closest('#ctxMenu [data-ctx="desktop-cut"]') : null;
+            } catch (err) {}
+            if (!btn) return;
+            var site = resolveSite(lastTarget);
+            if (site && site.url) window.dewebShell.createDesktopShortcut(site.url, site.title, site.chain);
+          }, true);
+
+          function clampMenu() {
+            var menu = document.getElementById('ctxMenu');
+            if (!menu || !menu.classList.contains('on')) return;
+            var vh = window.innerHeight || document.documentElement.clientHeight;
+            var top = parseFloat(menu.style.top);
+            if (!isNaN(top)) {
+              var maxTop = Math.max(6, vh - menu.offsetHeight - 6);
+              if (top > maxTop) menu.style.top = maxTop + 'px';
+            }
+          }
+
+          function ensure() {
+            var menu = document.getElementById('ctxMenu');
+            if (!menu) return;
+            var style = document.getElementById('deweb-desktop-cut-style');
+            if (!style) {
+              style = document.createElement('style');
+              style.id = 'deweb-desktop-cut-style';
+              style.textContent = '#ctxMenu.on{max-height:calc(100vh - 12px);overflow-y:auto}';
+              (document.head || document.documentElement).appendChild(style);
+            }
+            // The Web Desk owns #ctxPin; only the fallback button is skipped.
+            // The clamp observer must still run for the Desk's own menu.
+            if (!document.getElementById('ctxPin')
+                && !menu.querySelector('[data-ctx="desktop-cut"]')) {
+              var btn = document.createElement('button');
+              btn.type = 'button';
+              btn.id = 'dewebDesktopCutItem';
+              btn.setAttribute('data-ctx', 'desktop-cut');
+              btn.textContent = '添加到桌面';
+              menu.appendChild(btn);
+            }
+            if (!menu.__dewebCutClamp) {
+              menu.__dewebCutClamp = true;
+              try {
+                new MutationObserver(function () { setTimeout(clampMenu, 0); })
+                  .observe(menu, { attributes: true, attributeFilter: ['class', 'style'] });
+              } catch (e) {}
+            }
+          }
+
+          var tries = 0;
+          function boot() {
+            ensure();
+            if (++tries < 20) setTimeout(boot, 500);
+          }
+          if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', boot);
+          } else {
+            boot();
+          }
+        })();
+        """;
 
     private readonly TapeChainReader chain = new();
     private readonly HttpClient cloudHttp = new(new HttpClientHandler { UseCookies = false })
@@ -37,6 +184,7 @@ public partial class MainWindow : Window
     private CoreWebView2? core;
     private WalletWindow? walletWindow;
     private readonly List<SiteWindow> siteWindows = new();
+    private bool exitRequested;
     private SessionDiagnosticsWindow? sessionWindow;
     private TapeFileResult? lastRead;
     private bool selfTestStarted;
@@ -142,6 +290,7 @@ public partial class MainWindow : Window
                 bootstrap.Add(await File.ReadAllTextAsync(backgroundPath));
             if (File.Exists(bridgePath))
                 bootstrap.Add(await File.ReadAllTextAsync(bridgePath));
+            bootstrap.Add(DesktopShortcutBridgeJs);
             if (bootstrap.Count > 0)
                 await core.AddScriptToExecuteOnDocumentCreatedAsync(
                     string.Join("\n", bootstrap));
@@ -158,6 +307,13 @@ public partial class MainWindow : Window
             core.NewWindowRequested += (_, args) =>
             {
                 args.Handled = true;
+                // Same invariant as the message bridge: a page script alone must
+                // not open windows; require a real user-initiated popup.
+                if (!args.IsUserInitiated || !RecentNativeInput())
+                {
+                    Log.Write("main: blocked popup without user gesture " + SafeLogUrl(args.Uri));
+                    return;
+                }
                 if (SiteWindow.IsSafeSiteUrl(args.Uri))
                     OpenSiteWindow(args.Uri);
             };
@@ -174,6 +330,7 @@ public partial class MainWindow : Window
                 && ex.Message.Contains("runtime", StringComparison.OrdinalIgnoreCase))
             {
                 SetStatus("需要 Microsoft Edge WebView2 Runtime");
+                ShowMainLoadingError("需要 Microsoft Edge WebView2 Runtime\n安装后请重新打开 DeWEB。", false);
                 if (!autoSelfTest)
                 {
                     MessageBox.Show(
@@ -195,6 +352,10 @@ public partial class MainWindow : Window
                 return;
             }
             SetStatus("WebView2 init failed: " + ex.Message);
+            // Retry would call NavigateToApp with core == null (a no-op), so
+            // show the error without a dead button; a restart re-initializes.
+            ShowMainLoadingError(
+                "WebView2 初始化失败：" + ex.Message + "\n请重启 DeWEB。", false);
             if (autoSelfTest) ShutdownSelfTest(2);
         }
     }
@@ -344,6 +505,8 @@ public partial class MainWindow : Window
     private async void Core_NavigationCompleted(
         object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
+        try
+        {
         if (!e.IsSuccess)
         {
             Log.Write("main: navigation failed: " + e.WebErrorStatus);
@@ -382,7 +545,41 @@ public partial class MainWindow : Window
         selfTestStarted = true;
         await Task.Delay(700);
         await RunSelfTestAsync();
+        }
+        catch (Exception ex)
+        {
+            Log.Write("main: navigation completed handler failed: " + ex);
+        }
     }
+
+    private bool RecentNativeInput()
+    {
+        try
+        {
+            if (!IsActive && !IsKeyboardFocusWithin) return false;
+            var info = new LASTINPUTINFO
+            {
+                cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>()
+            };
+            if (!GetLastInputInfo(ref info)) return false;
+            var idle = unchecked((uint)Environment.TickCount - info.dwTime);
+            return idle < 2000;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LASTINPUTINFO
+    {
+        public uint cbSize;
+        public uint dwTime;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
 
     private async void Core_WebMessageReceived(
         object? sender, CoreWebView2WebMessageReceivedEventArgs e)
@@ -400,9 +597,27 @@ public partial class MainWindow : Window
             var id = root.TryGetProperty("id", out var idEl) ? idEl.GetString() ?? "" : "";
             if (id.Length == 0 || id.Length > 128) return;
 
+            // Privileged desktop actions require a recent native gesture; a
+            // page script alone must not open windows or write .lnk files.
+            if (method is "deweb_open_site" or "deweb_create_desktop_shortcut"
+                or "deweb_open_settings" or "deweb_disconnect_all" or "deweb_open_pro")
+            {
+                if (!RecentNativeInput())
+                {
+                    Log.Write("main: ignored privileged bridge call without native input: " + method);
+                    return;
+                }
+            }
+
             if (method == "deweb_open_site")
             {
                 OpenDesktopSite(root);
+                return;
+            }
+            if (method == "deweb_create_desktop_shortcut")
+            {
+                if (!HasBridgeVersion(root)) return;
+                CreateDesktopShortcut(root);
                 return;
             }
             if (method == "deweb_open_settings")
@@ -675,7 +890,7 @@ public partial class MainWindow : Window
                 SiteWindow.UpdateAllWalletAccounts(accounts);
         };
         walletWindow.DisconnectAllRequested += () => _ = DisconnectAllWalletsAsync();
-        walletWindow.Closed += (_, _) => walletWindow = null;
+        walletWindow.Closed += (_, _) => { walletWindow = null; MaybeExitWhenHidden(); };
         walletWindow.Show();
         walletWindow.Activate();
         return walletWindow;
@@ -800,7 +1015,10 @@ public partial class MainWindow : Window
             Log.Write("main: disconnect all wallets");
             cloudLoginStarted = false;
             try { cloudWatchCts?.Cancel(); } catch { }
-            try { File.WriteAllText(WalletResetMarker, DateTimeOffset.UtcNow.ToString("O")); } catch { }
+            // A self-test disconnect must not leave a reset marker that wipes
+            // the user's real OKX session on the next wallet open.
+            if (!autoSelfTest && !siteSelfTest && !cloudLogin)
+                try { File.WriteAllText(WalletResetMarker, DateTimeOffset.UtcNow.ToString("O")); } catch { }
 
             // Local state first: never wait for a network logout before the
             // user-visible wallet and site state is cleared.
@@ -824,11 +1042,15 @@ public partial class MainWindow : Window
                     Log.Write("main: main-page disconnect failed: " + ex.Message);
                 }
             }
-            if (walletWindow is not null)
+            var wallet = walletWindow;
+            if (wallet is not null)
             {
-                walletWindow.CancelPending();
-                await walletWindow.DisconnectWalletAsync();
-                walletWindow.ReloadWithReset();
+                wallet.CancelPending();
+                await wallet.DisconnectWalletAsync();
+                // The wallet window may have been closed while awaiting; never
+                // dereference the field again or reload a dead WebView2.
+                if (ReferenceEquals(walletWindow, wallet))
+                    wallet.ReloadWithReset();
             }
             SiteWindow.DisconnectAllWallets();
             SetStatus("钱包与站点钱包会话已断开");
@@ -862,7 +1084,7 @@ public partial class MainWindow : Window
         var disconnect = new System.Windows.Controls.MenuItem { Header = "断开全部钱包" };
         disconnect.Click += async (_, _) => await DisconnectAllWalletsAsync();
         var exit = new System.Windows.Controls.MenuItem { Header = "退出" };
-        exit.Click += (_, _) => Close();
+        exit.Click += (_, _) => ExitShell();
         menu.Items.Add(settings);
         menu.Items.Add(wallet);
         menu.Items.Add(new System.Windows.Controls.Separator());
@@ -927,6 +1149,13 @@ public partial class MainWindow : Window
                && string.Equals(uri.Host, "app.dewebdesk.link", StringComparison.OrdinalIgnoreCase);
     }
 
+    private static bool HasBridgeVersion(JsonElement root)
+    {
+        return root.TryGetProperty("bridgeVersion", out var version)
+               && version.ValueKind == JsonValueKind.Number
+               && version.TryGetInt32(out var n) && n == 1;
+    }
+
     private static bool HasProBridgeVersion(JsonElement root)
     {
         if (!root.TryGetProperty("bridgeVersion", out var version)
@@ -946,7 +1175,7 @@ public partial class MainWindow : Window
         return Regex.IsMatch(
             message,
             "^DeWEB Cloud Sync\\nAddress: 0x[0-9a-fA-F]{40}\\nNonce: [0-9a-fA-F]{32}\\n" +
-            "Issued At: [^\\n]+\\n(?:Origin: [^\\n]{1,200}\\n)?Chain: BSC$",
+            "Issued At: \\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z\\nChain: BSC$",
             RegexOptions.CultureInvariant);
     }
 
@@ -1151,6 +1380,12 @@ public partial class MainWindow : Window
                 Log.Write("main: desktop openSite rejected invalid URL");
                 return;
             }
+            if (Uri.TryCreate(url, UriKind.Absolute, out var openUri)
+                && SiteWindow.IsOfficialDeskHost(openUri.Host))
+            {
+                Log.Write("main: desktop openSite rejected official Desk host");
+                return;
+            }
             var hint = SiteWindow.NormalizeChain(chain);
             // Empty hint means "let SiteWindow infer from the URL"; never
             // silently convert an unknown/web hint into BSC here.
@@ -1161,6 +1396,169 @@ public partial class MainWindow : Window
         {
             Log.Write("main: desktop openSite failed: " + ex.Message);
         }
+    }
+
+    /**
+     * Create a Windows desktop shortcut for a Desk sub-site. The shortcut
+     * launches this same shell with --site/--chain, so it keeps the wallet,
+     * session and chain handling instead of opening a plain browser tab.
+     */
+    private void CreateDesktopShortcut(JsonElement root)
+    {
+        var id = "";
+        try
+        {
+            id = root.TryGetProperty("id", out var idEl)
+                 && idEl.ValueKind == JsonValueKind.String
+                ? idEl.GetString() ?? "" : "";
+            if (!root.TryGetProperty("params", out var parameters)
+                || parameters.ValueKind != JsonValueKind.Array
+                || parameters.GetArrayLength() < 2)
+            {
+                FailShortcut(id, "参数不完整");
+                return;
+            }
+            var url = parameters[0].ValueKind == JsonValueKind.String
+                ? parameters[0].GetString() ?? "" : "";
+            var title = parameters[1].ValueKind == JsonValueKind.String
+                ? parameters[1].GetString() ?? "" : "";
+            var chain = parameters.GetArrayLength() > 2
+                        && parameters[2].ValueKind == JsonValueKind.String
+                ? parameters[2].GetString() ?? "web" : "web";
+            if (!SiteWindow.IsSafeSiteUrl(url))
+            {
+                FailShortcut(id, "仅支持 https 链接");
+                return;
+            }
+            var uri = new Uri(url);
+            var host = uri.Host;
+            if (SiteWindow.IsOfficialDeskHost(host))
+            {
+                FailShortcut(id, "官方主站不支持创建快捷方式");
+                return;
+            }
+            // Never interpolate page strings into a command line. AbsoluteUri
+            // percent-encodes quotes/controls; reject anything that survives.
+            var safeUrl = uri.AbsoluteUri;
+            if (safeUrl.IndexOf('"') >= 0 || HasControlChars(safeUrl))
+            {
+                FailShortcut(id, "URL 包含不支持的字符");
+                return;
+            }
+            // Unknown/web chains normalize to empty = infer from the URL;
+            // the whitelist is the only thing that can reach --chain.
+            var safeChain = SiteWindow.NormalizeChain(chain);
+            var label = SanitizeShortcutName(title, host);
+            // Equal titles must not overwrite each other.
+            var name = label + " · " + ShortHash(safeUrl);
+            var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            if (string.IsNullOrEmpty(desktop))
+            {
+                FailShortcut(id, "找不到桌面目录");
+                return;
+            }
+            var lnkPath = Path.Combine(desktop, "DeWEB · " + name + ".lnk");
+            // Prefer the shell's own exe: ProcessPath is dotnet.exe when the
+            // shell was started via "dotnet DeWebPcShellPoc.dll".
+            var exe = Path.Combine(AppContext.BaseDirectory, "DeWebPcShellPoc.exe");
+            if (!File.Exists(exe)) exe = Environment.ProcessPath ?? "";
+            if (string.IsNullOrEmpty(exe))
+            {
+                FailShortcut(id, "找不到程序路径");
+                return;
+            }
+            var args = "--site \"" + safeUrl + "\" --chain \"" + safeChain + "\"";
+            // The URL/title came from the page; escape bidi/format characters
+            // so the confirmation cannot visually misrepresent the target.
+            var confirm = MessageBox.Show(
+                "为以下站点创建桌面快捷方式？\n\n" + DownloadGuard.DisplayName(safeUrl) +
+                "\n\n" + (label.Length > 0 ? DownloadGuard.DisplayName(label) : host),
+                "DeWEB 创建快捷方式",
+                MessageBoxButton.OKCancel, MessageBoxImage.Question,
+                MessageBoxResult.Cancel);
+            if (confirm != MessageBoxResult.OK)
+            {
+                FailShortcut(id, "用户取消了创建");
+                return;
+            }
+            var shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType is null)
+            {
+                FailShortcut(id, "系统不支持创建快捷方式");
+                return;
+            }
+            dynamic shell = Activator.CreateInstance(shellType)!;
+            dynamic lnk = shell.CreateShortcut(lnkPath);
+            lnk.TargetPath = exe;
+            lnk.Arguments = args;
+            lnk.WorkingDirectory = AppContext.BaseDirectory;
+            lnk.Description = "DeWEB Desk · " + (label.Length > 0 ? label : host);
+            var icon = Path.Combine(AppContext.BaseDirectory, "Assets", "deweb.ico");
+            if (File.Exists(icon)) lnk.IconLocation = icon;
+            lnk.Save();
+            Log.Write("main: desktop shortcut created " + lnkPath);
+            ReportShortcutResult(id, true, lnkPath, "");
+        }
+        catch (Exception ex)
+        {
+            Log.Write("main: desktop shortcut failed: " + ex.Message);
+            ReportShortcutResult(id, false, "", ex.Message);
+        }
+    }
+
+    private void FailShortcut(string id, string error)
+    {
+        Log.Write("main: desktop shortcut rejected: " + error);
+        ReportShortcutResult(id, false, "", error);
+    }
+
+    private void ReportShortcutResult(string id, bool ok, string path, string error)
+    {
+        try
+        {
+            core?.PostWebMessageAsJson(JsonSerializer.Serialize(new
+            {
+                id,
+                method = "deweb_desktop_shortcut_result",
+                ok,
+                path,
+                error
+            }));
+        }
+        catch (Exception ex)
+        {
+            Log.Write("main: shortcut result post failed: " + ex.Message);
+        }
+    }
+
+    private static string ShortHash(string value)
+    {
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(value));
+        return Convert.ToHexString(bytes.AsSpan(0, 4)).ToLowerInvariant();
+    }
+
+    private static bool HasControlChars(string value)
+    {
+        foreach (var c in value)
+            if (char.IsControl(c)) return true;
+        return false;
+    }
+
+    private static string SanitizeShortcutName(string title, string fallback)
+    {
+        var raw = string.IsNullOrWhiteSpace(title) ? fallback : title.Trim();
+        var cleaned = new StringBuilder(raw.Length);
+        foreach (var c in raw)
+        {
+            if (char.IsControl(c)) continue;
+            if (CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.Format) continue;
+            cleaned.Append(c);
+        }
+        var name = cleaned.ToString();
+        foreach (var c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
+        name = name.Trim().TrimEnd('.');
+        if (name.Length > 60) name = name.Substring(0, 60).Trim();
+        return name.Length > 0 ? name : "Site";
     }
 
     private async void CloudLogin_Click(object sender, RoutedEventArgs e)
@@ -1389,14 +1787,153 @@ public partial class MainWindow : Window
         OpenSiteWindow("https://example.com/");
     }
 
+    private bool HasVisibleSecondaryWindows()
+    {
+        if (sessionWindow is { IsVisible: true }) return true;
+        if (walletWindow is { IsVisible: true }) return true;
+        return SiteWindow.AnyVisibleInstance();
+    }
+
+    /// <summary>
+    /// A hidden wallet with a pending request must not let the Desk close:
+    /// the wallet's own Closing prompt can be declined, leaving the process
+    /// alive with zero visible windows. Bring it into view instead.
+    /// </summary>
+    private bool ShowHiddenPendingWallet()
+    {
+        var wallet = walletWindow;
+        if (wallet is null || wallet.IsVisible || wallet.PendingCount == 0)
+            return false;
+        try { wallet.Show(); wallet.Activate(); } catch { }
+        return true;
+    }
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        if (exitRequested)
+        {
+            base.OnClosing(e);
+            return;
+        }
+        if (ShowHiddenPendingWallet())
+        {
+            e.Cancel = true;
+            Log.Write("main: close blocked; hidden wallet has a pending request");
+            return;
+        }
+        if (HasVisibleSecondaryWindows())
+        {
+            // Keep the main window object alive while secondary windows run;
+            // a closed WPF window can never be shown again by the
+            // single-instance reactivation path.
+            e.Cancel = true;
+            Hide();
+            Log.Write("main: close intercepted -> hidden (visible secondary windows)");
+            return;
+        }
+        // No visible secondary windows. Close hidden secondaries so the
+        // process can actually exit, but never re-enter Show()/Close() from
+        // inside OnClosing (that throws while WPF is shutting down).
+        try { walletWindow?.Close(); } catch { }
+        try { sessionWindow?.Close(); } catch { }
+        SiteWindow.CloseAllInstances();
+        base.OnClosing(e);
+    }
+
+    private void ExitShell()
+    {
+        exitRequested = true;
+        if (ShowHiddenPendingWallet())
+        {
+            exitRequested = false;
+            try { Show(); } catch (InvalidOperationException) { }
+            Log.Write("exit: cancelled; hidden wallet has a pending request");
+            return;
+        }
+        SiteWindow.CloseAllInstances();
+        try { walletWindow?.Close(); } catch { }
+        try { sessionWindow?.Close(); } catch { }
+        // If a secondary window refused to close (e.g. a pending wallet
+        // request), keep the Desk alive instead of orphaning it hidden.
+        if (HasVisibleSecondaryWindows())
+        {
+            exitRequested = false;
+            try { Show(); } catch (InvalidOperationException) { }
+            Log.Write("exit: cancelled by a secondary window");
+            return;
+        }
+        try { Close(); } catch (InvalidOperationException) { }
+    }
+
+    private void MaybeExitWhenHidden()
+    {
+        if (exitRequested || IsVisible) return;
+        if (HasVisibleSecondaryWindows()) return;
+        Log.Write("main: hidden with no visible secondary windows -> exiting");
+        ExitShell();
+    }
+
+    internal static void NotifySecondaryWindowClosed()
+    {
+        var app = Application.Current;
+        if (app is null || app.Dispatcher.HasShutdownStarted) return;
+        if (app.MainWindow is not MainWindow main) return;
+        if (main.Dispatcher.CheckAccess()) main.MaybeExitWhenHidden();
+        else main.Dispatcher.BeginInvoke(main.MaybeExitWhenHidden);
+    }
+
+    /** Called by the single-instance pipe for a second .lnk launch. */
+    internal void OpenFromSecondInstance(string site, string chain)
+    {
+        try
+        {
+            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+            Show();
+            Activate();
+        }
+        catch (Exception ex)
+        {
+            Log.Write("second-instance: activate failed: " + ex.Message);
+        }
+        if (string.IsNullOrWhiteSpace(site)) return;
+        if (!SiteWindow.IsSafeSiteUrl(site))
+        {
+            Log.Write("second-instance: rejected invalid site URL");
+            return;
+        }
+        if (Uri.TryCreate(site, UriKind.Absolute, out var uri)
+            && SiteWindow.IsOfficialDeskHost(uri.Host))
+        {
+            Log.Write("second-instance: rejected official Desk host");
+            return;
+        }
+        OpenSiteWindow(site, chainHint: SiteWindow.NormalizeChain(chain));
+    }
+
     private void OpenSiteWindow(
         string url, string? clickText = null, string? clickText2 = null,
         string chainHint = "")
     {
+        if (!SiteWindow.IsSafeSiteUrl(url))
+        {
+            Log.Write("main: site window rejected invalid URL");
+            return;
+        }
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            && SiteWindow.IsOfficialDeskHost(uri.Host))
+        {
+            Log.Write("main: site window rejected official Desk host");
+            return;
+        }
+        if (!SiteWindow.AllowNewWindow())
+        {
+            Log.Write("main: site window blocked by window cap/rate limit");
+            return;
+        }
         var window = new SiteWindow(
             url, GetOrCreateWalletWindow, clickText, clickText2, chainHint);
         siteWindows.Add(window);
-        window.Closed += (_, _) => siteWindows.Remove(window);
+        window.Closed += (_, _) => { siteWindows.Remove(window); MaybeExitWhenHidden(); };
         window.Show();
     }
 
@@ -1412,7 +1949,7 @@ public partial class MainWindow : Window
         {
             Owner = this
         };
-        sessionWindow.Closed += (_, _) => sessionWindow = null;
+        sessionWindow.Closed += (_, _) => { sessionWindow = null; MaybeExitWhenHidden(); };
         sessionWindow.Show();
     }
 
@@ -1482,12 +2019,12 @@ public partial class MainWindow : Window
         MainLoading.Visibility = Visibility.Collapsed;
     }
 
-    private void ShowMainLoadingError(string text)
+    private void ShowMainLoadingError(string text, bool allowRetry = true)
     {
         MainLoading.Visibility = Visibility.Visible;
         MainLoadingText.Text = text;
         MainLoadingBar.Visibility = Visibility.Collapsed;
-        MainRetryButton.Visibility = Visibility.Visible;
+        MainRetryButton.Visibility = allowRetry ? Visibility.Visible : Visibility.Collapsed;
         MainWeb.Visibility = Visibility.Collapsed;
     }
 

@@ -91,15 +91,6 @@
                         <TextBlock Foreground="#7e8f85" FontFamily="Consolas" FontSize="10"
                                    TextWrapping="Wrap" Margin="0,3,0,0"
                                    Text="关闭时：钱包页未打开或未就绪，站点不会恢复保存地址。打开时：保留 7 天离线恢复，但本机会话文件被篡改的风险更高。"/>
-                        <CheckBox x:Name="StrictMainHashCheck"
-                                  Content="严格固定主文档（默认关；关=跟随链上当前 hash）"
-                                  Foreground="#c3cec6" FontFamily="Consolas" FontSize="11"
-                                  Margin="0,12,0,0"
-                                  Checked="StrictMainHash_Changed"
-                                  Unchecked="StrictMainHash_Changed"/>
-                        <TextBlock Foreground="#7e8f85" FontFamily="Consolas" FontSize="10"
-                                   TextWrapping="Wrap" Margin="0,3,0,0"
-                                   Text="默认跟随 X Layer 链上当前主文档 hash（与手机端一致）。打开严格模式后，只接受内置 hash 或签名 policy 的 hash；Web 更新前必须先上传 policy。"/>
                     </StackPanel>
                 </Border>
 

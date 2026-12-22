@@ -16,7 +16,6 @@ namespace DeWebPcShellPoc;
 internal sealed class TapeChainReader
 {
     public const string MainPath = TrustKeys.MainPath;
-    public const string ExpectedSha256 = TrustKeys.ExpectedSha256;
     public const string Registry = TrustKeys.Registry;
     public const string Container = TrustKeys.Container;
 
@@ -49,6 +48,7 @@ internal sealed class TapeChainReader
 
     private readonly SemaphoreSlim readGate = new(1, 1);
     private readonly Dictionary<string, (TapeFileResult File, DateTime At)> fileCache = new();
+    private readonly Dictionary<string, ulong> updatedAtWatermark = LoadWatermarks();
     private TapeManifest? manifestCache;
     private DateTime manifestAtUtc;
 
@@ -56,6 +56,51 @@ internal sealed class TapeChainReader
     {
         http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("DeWEB-PC-PoC", "0.1"));
         http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+    }
+
+    private static Dictionary<string, ulong> LoadWatermarks()
+    {
+        try
+        {
+            var file = AppPaths.FilePath("chain-watermark.json");
+            if (!File.Exists(file)) return new(StringComparer.OrdinalIgnoreCase);
+            var data = JsonSerializer.Deserialize<Dictionary<string, ulong>>(File.ReadAllText(file));
+            return data is null
+                ? new(StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, ulong>(data, StringComparer.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return new(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    private void SaveWatermarks()
+    {
+        try
+        {
+            var file = AppPaths.FilePath("chain-watermark.json");
+            var tmp = file + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(updatedAtWatermark), new UTF8Encoding(false));
+            File.Move(tmp, file, overwrite: true);
+        }
+        catch { }
+    }
+
+    private void EnforceWatermark(string path, Abi.FileInfo info)
+    {
+        if (info.UpdatedAt == 0) return;
+        if (updatedAtWatermark.TryGetValue(path, out var seen) && info.UpdatedAt < seen)
+            throw new InvalidDataException(
+                $"chain rollback rejected for {path}: updatedAt {info.UpdatedAt} < {seen}");
+    }
+
+    private void UpdateWatermark(string path, Abi.FileInfo info)
+    {
+        if (info.UpdatedAt == 0) return;
+        if (updatedAtWatermark.TryGetValue(path, out var seen) && info.UpdatedAt <= seen) return;
+        updatedAtWatermark[path] = info.UpdatedAt;
+        SaveWatermarks();
     }
 
     public async Task<TapeFileResult> ReadMainAsync(
@@ -89,14 +134,6 @@ internal sealed class TapeChainReader
         string requestedPath, bool forceRefresh = false,
         bool requirePinned = false, CancellationToken ct = default)
     {
-        // Strict mode may preload a compiled/policy-approved hash before the
-        // chain query. Android-aligned default mode always resolves the current
-        // on-chain fileInfo first so an old cache cannot hide an update.
-        if (!forceRefresh && ProfileSettings.StrictMainHash
-            && IsMainRequest(requestedPath)
-            && TryReadMainCache(out var cachedMain))
-            return cachedMain;
-
         await readGate.WaitAsync(ct);
         try
         {
@@ -109,16 +146,25 @@ internal sealed class TapeChainReader
             if (info.ChunkCount == 0)
                 return null;
             ValidateInfo(info);
+            EnforceWatermark(path, info);
             var cacheKey = path + "|" + info.Sha256.ToLowerInvariant();
             if (!forceRefresh
                 && !IsMainRequest(path)
                 && fileCache.TryGetValue(cacheKey, out var hit)
                 && DateTime.UtcNow - hit.At < CacheTtl)
+            {
+                // Cached bytes were verified under this sha; safe to advance.
+                UpdateWatermark(path, info);
                 return hit.File;
-            if (!forceRefresh && !ProfileSettings.StrictMainHash
+            }
+            if (!forceRefresh
                 && IsMainRequest(requestedPath)
                 && TryReadAnyMainCache(info.Sha256, out var currentCached))
+            {
+                // TryReadAnyMainCache re-hashes the file before returning.
+                UpdateWatermark(path, info);
                 return currentCached;
+            }
             var bytes = await ReadAllBytesAsync(path, info.Size, ct);
             var actual = Sha256Hex(bytes);
             if ((ulong)bytes.Length != info.Size)
@@ -127,28 +173,24 @@ internal sealed class TapeChainReader
             if (!string.Equals(actual, info.Sha256, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException(
                     $"{path}: on-chain sha256 {info.Sha256[..12]}… != decoded {actual[..12]}…");
-            if (pin && !string.Equals(actual, ExpectedSha256, StringComparison.OrdinalIgnoreCase))
-            {
-                if (ProfileSettings.StrictMainHash)
-                {
-                    var isMain = string.Equals(path, MainPath, StringComparison.Ordinal);
-                    if (!isMain || !await MainHashPolicy.IsAllowedAsync(actual, ct))
-                        throw new InvalidDataException(
-                            "chain sha256 does not match the shell's pinned main hash or signed policy");
-                    Log.Write("chain: main hash accepted by signed policy " + actual[..12] + "…");
-                }
-                else
-                {
-                    // Android-aligned mode: the current chain fileInfo hash is
-                    // the source of truth after the 2-operator RPC consensus
-                    // and the on-chain byte/hash check above.
-                    Log.Write("chain: following current main hash " + actual[..12] + "…");
-                }
-            }
+            // Advance the rollback watermark only after the bytes are verified.
+            UpdateWatermark(path, info);
 
             var result = new TapeFileResult(
                 path, bytes, actual, info.Size, info.ChunkCount, info.ContentType);
             fileCache[cacheKey] = (result, DateTime.UtcNow);
+            // The cache previously lived until a manual forceRefresh. Bound it
+            // so a long-lived shell does not keep every visited asset forever.
+            if (fileCache.Count > 256)
+            {
+                var cutoff = DateTime.UtcNow - CacheTtl;
+                foreach (var stale in fileCache
+                             .Where(kv => kv.Value.At < cutoff)
+                             .Select(kv => kv.Key)
+                             .ToList())
+                    fileCache.Remove(stale);
+                if (fileCache.Count > 256) fileCache.Clear();
+            }
             if (pin && string.Equals(path, MainPath, StringComparison.Ordinal))
                 TryWriteMainCache(actual, bytes);
             Log.Write($"chain: verified {path} {actual[..12]}… · " +
@@ -172,50 +214,6 @@ internal sealed class TapeChainReader
 
     private static string MainCacheFileFor(string hash) =>
         Path.Combine(ChainCacheDir, "index-" + hash.ToLowerInvariant() + ".html");
-
-    private static bool TryReadMainCache(out TapeFileResult? result)
-    {
-        result = null;
-        var accepted = MainHashPolicy.CachedAcceptedHashes();
-        var candidates = new List<string>();
-        if (MainHashPolicy.HasCachedPolicy())
-        {
-            if (accepted.Contains(ExpectedSha256)) candidates.Add(ExpectedSha256);
-        }
-        else
-        {
-            candidates.Add(ExpectedSha256);
-        }
-        foreach (var hash in accepted)
-            if (!candidates.Contains(hash, StringComparer.OrdinalIgnoreCase))
-                candidates.Add(hash);
-        foreach (var expected in candidates.Take(8))
-        {
-            try
-            {
-                var path = MainCacheFileFor(expected);
-                if (!File.Exists(path)) continue;
-                var bytes = File.ReadAllBytes(path);
-                var hash = Sha256Hex(bytes);
-                if (!string.Equals(hash, expected, StringComparison.OrdinalIgnoreCase))
-                {
-                    try { File.Delete(path); } catch { }
-                    Log.Write("chain: rejected tampered main cache");
-                    continue;
-                }
-                result = new TapeFileResult(
-                    MainPath, bytes, hash, (ulong)bytes.Length,
-                    (ulong)Math.Ceiling(bytes.Length / (double)RangeBytes), "text/html");
-                Log.Write("chain: main cache hit · " + bytes.Length + " B");
-                return true;
-            }
-            catch (Exception ex)
-            {
-                Log.Write("chain: main cache read failed: " + ex.Message);
-            }
-        }
-        return false;
-    }
 
     private static bool TryReadAnyMainCache(string hash, out TapeFileResult? result)
     {
@@ -309,6 +307,14 @@ internal sealed class TapeChainReader
             return path;
         if (string.IsNullOrWhiteSpace(manifest.Fallback))
             return null;
+        // Only an app route (extensionless or .html) may fall back to the
+        // pinned document. A missing .js/.css/.png must stay a 404: serving
+        // the HTML fallback made the 404 branch dead and hid missing assets.
+        var ext = Path.GetExtension(path);
+        if (ext.Length > 0
+            && !ext.Equals(".html", StringComparison.OrdinalIgnoreCase)
+            && !ext.Equals(".htm", StringComparison.OrdinalIgnoreCase))
+            return null;
         return NormalizePath(manifest.Fallback);
     }
 
@@ -350,8 +356,47 @@ internal sealed class TapeChainReader
 
         var tasks = Endpoints
             .Select(e => QueryHexOneAsync(e, data, outerCt, timeout.Token))
-            .ToArray();
-        var results = await Task.WhenAll(tasks);
+            .ToList();
+        // Return as soon as two independent operators agree. With four
+        // endpoints this is at least half, so it cannot prefer a minority
+        // group; the old code waited for every endpoint (up to 9 s) even
+        // after the consensus threshold was already met.
+        var results = new List<(RpcEndpoint Endpoint, string? Hex, string? Error)>();
+        var operatorsByHex = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        string? early = null;
+        while (tasks.Count > 0)
+        {
+            var done = await Task.WhenAny(tasks);
+            tasks.Remove(done);
+            var result = await done;
+            results.Add(result);
+            if (result.Hex is null) continue;
+            var key = result.Hex.ToLowerInvariant();
+            if (!operatorsByHex.TryGetValue(key, out var operators))
+            {
+                operators = new HashSet<string>(StringComparer.Ordinal);
+                operatorsByHex[key] = operators;
+            }
+            operators.Add(result.Endpoint.Operator);
+            if (operators.Count >= 2)
+            {
+                early = result.Hex;
+                break;
+            }
+        }
+        if (early is not null)
+        {
+            timeout.Cancel();
+            try { await Task.WhenAll(tasks); }
+            catch (OperationCanceledException) when (outerCt.IsCancellationRequested) { throw; }
+            catch { }
+            return early;
+        }
+        if (tasks.Count > 0)
+        {
+            var rest = await Task.WhenAll(tasks);
+            results.AddRange(rest);
+        }
         outerCt.ThrowIfCancellationRequested();
 
         var group = results
@@ -406,6 +451,11 @@ internal sealed class TapeChainReader
             throw new InvalidDataException("fileInfo size out of range: " + info.Size);
         if (info.Sha256.Length != 64 || info.Sha256.Any(c => !Uri.IsHexDigit(c)))
             throw new InvalidDataException("fileInfo sha256 is not 32 bytes");
+        // A future-dated updatedAt must not be able to advance (poison) the
+        // rollback watermark; allow one hour of clock skew at most.
+        var nowSec = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (info.UpdatedAt > nowSec + 3600UL)
+            throw new InvalidDataException("fileInfo updatedAt is in the future: " + info.UpdatedAt);
     }
 
     private async Task<byte[]> ReadAllBytesAsync(
@@ -500,6 +550,8 @@ internal sealed class TapeChainReader
             {
                 using var content = new StringContent(request, Encoding.UTF8, "application/json");
                 using var response = await http.PostAsync(endpoint.Url, content, ct);
+                if (response.Content.Headers.ContentLength is > 4L * 1024 * 1024)
+                    throw new InvalidDataException("RPC response exceeds 4 MB");
                 var body = await response.Content.ReadAsStringAsync(ct);
                 if (!response.IsSuccessStatusCode)
                     throw new HttpRequestException(

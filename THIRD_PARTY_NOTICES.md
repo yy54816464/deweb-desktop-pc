@@ -1,6 +1,6 @@
 # Third-party notices
 
-DeWEB PC Shell 0.1.0 includes or depends on the components below.
+DeWEB PC Shell 0.1.18 includes or depends on the components below.
 Full license texts are included under `licenses/` unless the component is
 provided by the operating system.
 

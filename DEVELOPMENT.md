@@ -27,29 +27,36 @@ Debug 构建跳过发布用 Assets 完整性校验，适合开发。
 官方 Release 构建需要：
 
 - 与 `TrustKeys.UpdatePublicKeyBase64` 匹配的更新签名私钥
-- 与 `TrustKeys.PolicyPublicKeyBase64` 匹配的 policy 签名私钥
 - Assets 签名
 
 私钥不得放入项目目录。构建脚本要求：
 
 ```powershell
 $env:DEWEB_SIGNING_KEY = "<update-private.pem>"
-powershell -ExecutionPolicy Bypass -File .\build-release.ps1 -Version 0.1.0
+powershell -ExecutionPolicy Bypass -File .\build-release.ps1 -Version 0.1.18
 ```
 
 签名私钥缺失时，Release 不应用于发布。
+
+## 数据与卸载
+
+运行数据位于 `%LOCALAPPDATA%\DeWEB`。MSI 卸载会在 RemoveFiles 前运行
+`DeWebPcShellPoc.exe --cleanup --quiet`，**删除这些运行数据**（钱包 profile、站点会话、
+布局、链上水位等）；升级（`UPGRADINGPRODUCTCODE`）不会触发清理。需要保留数据时不要通过
+MSI 卸载，改为手动删除程序目录。
 
 ## Tests
 
 ```powershell
 DeWebPcShellPoc.exe --selftest
 DeWebPcShellPoc.exe --site-selftest --site https://example.com/ --chain xlayer
+DeWebPcShellPoc.exe --reset-chain-watermark   # 关闭应用后运行；清除 updatedAt 回滚水位
+DeWebPcShellPoc.exe --cleanup-profiles        # 关闭应用后运行；删除 per-site WebView2 profiles（会登出站点 Cookie）
 ```
 
-## Main document hash modes
+## Main document hash
 
-- 默认：跟随 X Layer 链上当前 `fileInfo.sha256`（2 家独立 RPC 共识）
-- 严格：设置中打开严格模式，使用内置 root + 签名 `pc-main-policy.json`
+主容器始终跟随 X Layer 链上当前 `fileInfo.sha256`（2 家独立 RPC 共识），与手机端一致；不再提供严格固定/policy 模式。
 
 ## Packaging
 

@@ -36,7 +36,14 @@ internal static class LegalConsentStore
                 version = Version,
                 acceptedAt = DateTimeOffset.UtcNow.ToString("O")
             });
-            File.WriteAllText(FilePath, json, new UTF8Encoding(false));
+            var tmp = FilePath + ".tmp";
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                var bytes = new UTF8Encoding(false).GetBytes(json);
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            File.Move(tmp, FilePath, overwrite: true);
             return true;
         }
         catch

@@ -5,8 +5,12 @@ if (!window.dewebShell || !window.dewebShell.isElectron || !window.dewebShell.on
 
   var ui = null;
   var accounts = [];
+  // Until ensureUi has actually run, an empty accounts array means "not
+  // hydrated", not "logged out". The native probe must be able to tell them
+  // apart, otherwise a freshly opened wallet page revokes site sessions.
+  var hydrated = false;
   // Native-only read-only probe for validating restored site sessions.
-  window.__dewebWalletGetAccounts = function(){ return accounts.slice(); };
+  window.__dewebWalletGetAccounts = function(){ return hydrated ? accounts.slice() : null; };
 var walletBusy = false;
   var chain = 'eip155:196';
   var chainHex = '0xc4';
@@ -48,11 +52,14 @@ var walletBusy = false;
   if (!window.__dewebKeepWalletCache) clearWalletCache();
   var RPCS = { '56': 'https://bsc-rpc.publicnode.com', '196': 'https://rpc.xlayer.tech', '1': 'https://ethereum-rpc.publicnode.com' };
   var selectedChain = 'bsc';
-  async function publicRpc(method, params){
-    var id = parseInt((chain.split(':')[1] || '196'), 10);
+  async function publicRpc(method, params, requestChain){
+    var id = parseInt((requestChain.split(':')[1] || '196'), 10);
     var url = RPCS[String(id)] || RPCS['196'];
+    var controller = new AbortController();
+    var timeout = setTimeout(function(){ controller.abort(); }, 8000);
     try {
       var r = await fetch(url, {
+        signal: controller.signal,
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: Date.now(), method: method, params: params || [] })
@@ -60,11 +67,18 @@ var walletBusy = false;
       var j = await r.json();
       if (j && j.error) throw new Error(j.error.message || 'rpc error');
       if (j && j.result !== undefined) return j.result;
-    } catch(e) {}
+    } catch(e) {
+      // The native transport has its own bounded request timeout.
+    } finally { clearTimeout(timeout); }
     try {
-      if (window.dewebShell && window.dewebShell.rpc) return await window.dewebShell.rpc(method, params, String(id));
+      if (window.dewebShell && typeof window.dewebShell.rpc === 'function') {
+        var fallback = await window.dewebShell.rpc(method, params, String(id));
+        if (fallback !== null && fallback !== undefined) return fallback;
+      }
     } catch(e) {}
-    return null;
+    // Never turn a failed lookup into a successful null: callers must get an
+    // explicit error response for the request id.
+    throw new Error('RPC 不可用');
   }
   function loadOkx(){
     if (window.OKXTonConnectUISdk && window.OKXTonConnectUISdk.OKXUniversalConnectUI) return Promise.resolve();
@@ -200,11 +214,16 @@ var walletBusy = false;
       var msg = p[0];
       if (typeof msg === 'string' && /^0x/i.test(msg)) {
         var text = hexToText(msg);
-        lines.push('消息文本：' + (text ? text.slice(0, 1200) : '(不可读的二进制数据)'));
-        lines.push('消息 Hex：' + msg.slice(0, 300));
+        lines.push('消息文本：' + (text
+          ? (text.length > 1200 ? text.slice(0, 1200) + '…' : text)
+          : '(不可读的二进制数据)'));
+        if (text && text.length > 1200)
+          lines.push('⚠️ 消息过长，此处仅显示前 1200 字符；完整内容在签名确认页。');
+        lines.push('消息 Hex：' + msg.slice(0, 300) + (msg.length > 300 ? '…' : ''));
         if (!text) lines.push('⚠️ 不可读消息，可能包含授权内容。');
       } else {
-        lines.push('消息：' + String(msg).slice(0, 1200));
+        var sm = String(msg);
+        lines.push('消息：' + sm.slice(0, 1200) + (sm.length > 1200 ? '…（已截断）' : ''));
       }
     } else {
       var typed = p[0];
@@ -337,7 +356,7 @@ var walletBusy = false;
     return true;
   }
   function dbg(m){ try{ window.__dewebCloudPhase = String(m); }catch(e){} try{ console.log('DEWEBDBG ' + m); }catch(e){} try{ if(window.dewebShell && window.dewebShell.debug) window.dewebShell.debug(m); }catch(e){} }
-  async function ensureUi(){
+  async function ensureUi(requestChain){
     dbg('ensureUi start');
     await loadOkx();
     dbg('okx bundle loaded');
@@ -392,9 +411,10 @@ var walletBusy = false;
     /* Keep the same OKX session across BSC / X Layer sites.
        Do not validate eth_accounts on the requested chain here: switching
        chains used to time out, drop the session and force a second QR scan. */
+    var effectiveChain = requestChain || chain;
     if (!accounts.length){
-      var defaultChain = (chain.split(':')[1] || '196');
-      var targetChain = chain || ('eip155:' + defaultChain);
+      var defaultChain = (effectiveChain.split(':')[1] || '196');
+      var targetChain = effectiveChain || ('eip155:' + defaultChain);
       /* OKX sessions are namespace-scoped.  A BSC-only session rejects X Layer
          (and vice versa) with "Namespace not include the chain eip155:56".
          Authorize both DeWEB chains up front, but use the site's chain as the
@@ -419,10 +439,11 @@ var walletBusy = false;
       }
       accounts = parseAccounts(session);
       if (!accounts.length){
-        try { var got = await ui.request({ method:'eth_accounts', params: [] }, chain); if (Array.isArray(got)) accounts = got; } catch(e){}
+        try { var got = await ui.request({ method:'eth_accounts', params: [] }, effectiveChain); if (Array.isArray(got)) accounts = got; } catch(e){}
       }
     }
     if (!accounts.length) throw new Error('no wallet account');
+    hydrated = true;
     notifyAccounts(accounts);
     return ui;
   }
@@ -511,12 +532,14 @@ var walletBusy = false;
       var windowId = String(req.windowId || origin);
       var alreadyConnected = isConnected(origin);
       var forceConnect = !!req.forceConnect;
-      window.__dewebStrictConnect = strict && !accounts.length && !ui;
-      if (hint && method !== 'wallet_switchEthereumChain') setChainFor(origin, 'eip155:' + hint);
-      var oc = chainFor(origin);
-      if (oc){ chain = oc; chainHex = '0x' + parseInt(oc.split(':')[1], 10).toString(16); }
-      if (method === 'eth_chainId') return ok(chainHex);
-      if (method === 'net_version') return ok(String(parseInt(chainHex, 16)));
+      // A read-only request must not mutate the module-level chain: while a
+      // send/sign is waiting for user confirmation, another window's
+      // eth_chainId/eth_accounts used to overwrite it and the confirmed
+      // transaction was submitted on the wrong network.
+      var requestChain = hint ? 'eip155:' + hint : (chainFor(origin) || chain);
+      function requestHex(){ return '0x' + parseInt((requestChain.split(':')[1] || '196'), 10).toString(16); }
+      if (method === 'eth_chainId') return ok(requestHex());
+      if (method === 'net_version') return ok(String(parseInt(requestHex(), 16)));
       if (method === 'eth_accounts') {
         // Strict mode: an origin that has not completed an OKX connection in
         // this wallet session must not receive accounts, even if it was
@@ -525,6 +548,8 @@ var walletBusy = false;
         return ok(((hint || siteSession[origin]) && approved(origin)) ? accounts : []);
       }
       if (method === 'eth_requestAccounts' || method === 'wallet_requestPermissions'){
+        window.__dewebStrictConnect = strict && !accounts.length && !ui;
+        if (hint) setChainFor(origin, requestChain);
         if (accounts.length && ui && typeof ui.connected === 'function'){
         try { if (ui.connected() === false) dropOkxSession(); } catch(e) {}
       }
@@ -565,10 +590,10 @@ var walletBusy = false;
             setChainFor(origin, picked);
           }
         }
-        oc = chainFor(origin);
-        if (oc){ chain = oc; chainHex = '0x' + parseInt(oc.split(':')[1], 10).toString(16); }
+        var oc = chainFor(origin);
+        if (oc){ requestChain = oc; chain = oc; chainHex = requestHex(); }
         try {
-          await ensureUi();
+          await ensureUi(requestChain);
           if (gen !== generation) throw Object.assign(new Error('Wallet disconnected'), { code: 4001 });
         } catch (e) {
           dropOkxSession();
@@ -585,7 +610,7 @@ var walletBusy = false;
       }
       if (method === 'wallet_switchEthereumChain'){
         if (!approved(origin)) throw Object.assign(new Error('Site not authorized'), { code: 4100 });
-        await ensureUi();
+        await ensureUi(requestChain);
         var target = params && params[0] && params[0].chainId;
         if (!target) throw new Error('missing chainId');
         var dec = parseInt(target, 16);
@@ -599,26 +624,22 @@ var walletBusy = false;
       }
       if (method === 'eth_sendTransaction'){
         if (!approved(origin)) throw Object.assign(new Error('Site not authorized'), { code: 4100 });
-        await ensureUi();
+        await ensureUi(requestChain);
         var tx = (params && params[0]) || {};
         if (!req.nativeConfirmed) {
           var yes = await confirmBox('发送交易', '站点：' + origin + '\n\n' + await describeTx(tx), { cancelText: '取消', confirmText: '发送交易' });
           if (!yes) throw Object.assign(new Error('User rejected'), { code: 4001 });
         }
-        return ok(await ui.request({ method: method, params: params }, chain));
+        return ok(await ui.request({ method: method, params: params }, requestChain));
       }
       if (method === 'personal_sign' || method === 'eth_signTypedData_v4'){
         if (!approved(origin)) throw Object.assign(new Error('Site not authorized'), { code: 4100 });
-        await ensureUi();
+        await ensureUi(requestChain);
         if (!req.nativeConfirmed) {
           var okSign = await confirmBox('签名请求', '站点：' + origin + '\n\n' + describeSign(method, params), { cancelText: '取消', confirmText: '签名' });
           if (!okSign) throw Object.assign(new Error('User rejected'), { code: 4001 });
         }
-        return ok(await ui.request({ method: method, params: params }, chain));
-      }
-      var reads = ['eth_call','eth_estimateGas','eth_getBalance','eth_blockNumber','eth_getTransactionReceipt','eth_getCode','eth_getTransactionCount','eth_gasPrice','eth_feeHistory','eth_getLogs','eth_getBlockByNumber','eth_getTransactionByHash','eth_getBlockByHash','eth_getStorageAt','eth_maxPriorityFeePerGas'];
-      if (reads.indexOf(method) >= 0){
-        return ok(await publicRpc(method, params));
+        return ok(await ui.request({ method: method, params: params }, requestChain));
       }
       throw new Error('unsupported wallet method: ' + method);
     } catch(e) { fail(e); }
@@ -641,7 +662,24 @@ var walletBusy = false;
     return true;
   };
 
+  var PUBLIC_RPC_METHODS = new Set(['eth_call','eth_estimateGas','eth_getBalance','eth_blockNumber','eth_getTransactionReceipt','eth_getCode','eth_getTransactionCount','eth_gasPrice','eth_feeHistory','eth_getLogs','eth_getBlockByNumber','eth_getTransactionByHash','eth_getBlockByHash','eth_getStorageAt','eth_maxPriorityFeePerGas']);
+  var READ_ONLY_METHODS = new Set(['eth_chainId', 'net_version', 'eth_accounts']);
   window.dewebShell.onWalletRequest(function(req){
+    // A stuck interactive confirm must not block read-only probes.
+    if (PUBLIC_RPC_METHODS.has(req.method)) {
+      var origin = req.origin || 'unknown';
+      var requestChain = req.chainHint ? 'eip155:' + req.chainHint : (chainFor(origin) || chain);
+      publicRpc(req.method, req.params, requestChain).then(function(result){
+        window.dewebShell.sendWalletResponse({ id: req.id, result: result });
+      }, function(e){
+        window.dewebShell.sendWalletResponse({ id: req.id, error: { code: -32603, message: String(e.message || e) } });
+      });
+      return;
+    }
+    if (READ_ONLY_METHODS.has(req.method)) {
+      handle(req);
+      return;
+    }
     queue = queue.then(function(){ return handle(req); });
   });
   setTimeout(function(){

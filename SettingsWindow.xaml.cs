@@ -58,7 +58,6 @@ public partial class SettingsWindow : Window
         SharedProfileRadio.IsChecked = shared;
         IndependentProfileRadio.IsChecked = !shared;
         AllowOfflineCheck.IsChecked = ProfileSettings.AllowOfflineSiteSession;
-        StrictMainHashCheck.IsChecked = ProfileSettings.StrictMainHash;
         settingsLoading = false;
         UpdateProfileModeNote();
 #if !DEBUG
@@ -70,23 +69,22 @@ public partial class SettingsWindow : Window
     private void ProfileMode_Checked(object sender, RoutedEventArgs e)
     {
         if (settingsLoading) return;
+        bool ok;
         if (SharedProfileRadio.IsChecked == true)
-            ProfileSettings.SetSharedHostProfile(true);
+            ok = ProfileSettings.SetSharedHostProfile(true);
         else if (IndependentProfileRadio.IsChecked == true)
-            ProfileSettings.SetSharedHostProfile(false);
+            ok = ProfileSettings.SetSharedHostProfile(false);
+        else
+            ok = true;
+        ActionStatus.Text = ok ? "" : "设置保存失败：无法写入本地配置文件，重启后可能恢复旧值";
         UpdateProfileModeNote();
     }
 
     private void AllowOffline_Changed(object sender, RoutedEventArgs e)
     {
         if (settingsLoading) return;
-        ProfileSettings.SetAllowOfflineSiteSession(AllowOfflineCheck.IsChecked == true);
-    }
-
-    private void StrictMainHash_Changed(object sender, RoutedEventArgs e)
-    {
-        if (settingsLoading) return;
-        ProfileSettings.SetStrictMainHash(StrictMainHashCheck.IsChecked == true);
+        var ok = ProfileSettings.SetAllowOfflineSiteSession(AllowOfflineCheck.IsChecked == true);
+        ActionStatus.Text = ok ? "" : "设置保存失败：无法写入本地配置文件，重启后可能恢复旧值";
     }
 
     private void UpdateProfileModeNote()

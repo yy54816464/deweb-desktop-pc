@@ -11,7 +11,6 @@ internal static class ProfileSettings
     private static readonly string FilePath = AppPaths.FilePath("profile-settings.json");
     private static bool sharedHost;
     private static bool allowOfflineSiteSession;
-    private static bool strictMainHash;
 
     static ProfileSettings()
     {
@@ -28,57 +27,43 @@ internal static class ProfileSettings
         get { lock (Gate) return allowOfflineSiteSession; }
     }
 
-    /// <summary>false = follow the current on-chain main hash (Android mode).</summary>
-    public static bool StrictMainHash
-    {
-        get { lock (Gate) return strictMainHash; }
-    }
-
-    public static void SetSharedHostProfile(bool value)
+    public static bool SetSharedHostProfile(bool value)
     {
         lock (Gate)
         {
             sharedHost = value;
-            Save();
+            return Save();
         }
     }
 
-    public static void SetAllowOfflineSiteSession(bool value)
+    public static bool SetAllowOfflineSiteSession(bool value)
     {
         lock (Gate)
         {
             allowOfflineSiteSession = value;
-            Save();
+            return Save();
         }
     }
 
-    public static void SetStrictMainHash(bool value)
-    {
-        lock (Gate)
-        {
-            strictMainHash = value;
-            Save();
-        }
-    }
-
-    private static void Save()
+    private static bool Save()
     {
         try
         {
             var json = JsonSerializer.Serialize(new
             {
                 sharedHost,
-                allowOfflineSiteSession,
-                strictMainHash
+                allowOfflineSiteSession
             });
             var tmp = FilePath + ".tmp";
             Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
             File.WriteAllText(tmp, json, new UTF8Encoding(false));
             File.Move(tmp, FilePath, overwrite: true);
+            return true;
         }
         catch (Exception ex)
         {
             Log.Write("settings: profile mode save failed: " + ex.Message);
+            return false;
         }
     }
 
@@ -95,15 +80,11 @@ internal static class ProfileSettings
             allowOfflineSiteSession =
                 root.TryGetProperty("allowOfflineSiteSession", out var o)
                 && o.ValueKind == JsonValueKind.True;
-            strictMainHash =
-                root.TryGetProperty("strictMainHash", out var sm)
-                && sm.ValueKind == JsonValueKind.True;
         }
         catch
         {
             sharedHost = false;
             allowOfflineSiteSession = false;
-            strictMainHash = false;
         }
     }
 }

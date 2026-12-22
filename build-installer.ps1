@@ -44,8 +44,18 @@ function DirId([string]$rel) {
     $parent = Split-Path $rel -Parent
     if ($parent -eq $null) { $parent = "" }
     $parentId = DirId($parent)
-    $id = "D_" + (($rel -replace '[^A-Za-z0-9]', '_'))
-    if ($id.Length -gt 60) { $id = $id.Substring(0, 60) }
+    # Sanitizing maps "a-b" and "a_b" to the same string, and a long path can
+    # collide after truncation. Append a short path hash so Directory Ids stay
+    # unique; WiX otherwise fails with a duplicate-ID error.
+    $san = ($rel -replace '[^A-Za-z0-9]', '_')
+    if ($san.Length -gt 50) { $san = $san.Substring(0, 50) }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hex = ([System.BitConverter]::ToString(
+            $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($rel))) -replace '-', '')
+        $hash = $hex.Substring(0, 8).ToLowerInvariant()
+    } finally { $sha.Dispose() }
+    $id = "D_" + $san + "_" + $hash
     $dirs[$rel] = $id
     return $id
 }
